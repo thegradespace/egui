@@ -2253,7 +2253,20 @@ fn reorder_row_visually(point_scale: PointScale, row: &mut Row) {
         let mut place = |b: usize| {
             for i in blocks[b].clone() {
                 let glyph = &mut glyphs[i];
-                glyph.pos.x = point_scale.round_to_pixel(pen + (glyph.pos.x - origins[b]));
+                // The chars a ligature covers after its first have glyphs with no width and
+                // nothing to draw. They were laid out after the ligature, at its end going
+                // left to right; in right-to-left text its end is its left edge, and that
+                // is where a cursor after them belongs.
+                let after_ligature = i != blocks[b].start
+                    && glyph.is_rtl()
+                    && glyph.advance_width <= 0.0
+                    && glyph.uv_rect.is_nothing();
+                let offset = if after_ligature {
+                    0.0
+                } else {
+                    glyph.pos.x - origins[b]
+                };
+                glyph.pos.x = point_scale.round_to_pixel(pen + offset);
                 visual_order.push(i as u32);
             }
             pen += widths[b];
@@ -3909,6 +3922,51 @@ mod tests {
             xs.is_sorted_by(|a, b| a < b),
             "{:?}: glyphs {left_to_right:?} are at {xs:?}",
             row.text()
+        );
+    }
+
+    /// A ligature is one glyph for several chars: the chars after its first get zero-width
+    /// continuation glyphs. In right-to-left text the ligature's logical end is its left edge,
+    /// so that is where they go, and where the cursor is drawn after typing the word.
+    ///
+    /// Needs a font with the ligature (Noto Sans Arabic has it): its path in
+    /// `EGUI_TEST_ARABIC_FONT`. Skipped without one.
+    #[test]
+    fn cursor_after_a_right_to_left_ligature_is_at_its_left_edge() {
+        let Some(font) = std::env::var_os("EGUI_TEST_ARABIC_FONT") else {
+            return;
+        };
+        let mut definitions = FontDefinitions::empty();
+        definitions.font_data.insert(
+            "arabic".to_owned(),
+            Arc::new(FontData::from_owned(std::fs::read(font).unwrap())),
+        );
+        definitions
+            .families
+            .insert(FontFamily::Proportional, vec!["arabic".to_owned()]);
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        let text = "بسم الله";
+        let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+            text.to_owned(),
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        let row = &galley.rows[0].row;
+        assert_eq!(row.text(), text);
+        let ligature = row.glyphs.iter().rposition(|g| 0.0 < g.advance_width).unwrap();
+        assert!(
+            ligature + 1 < row.glyphs.len(),
+            "the font shapes the last word with a ligature: {:?}",
+            row.glyphs.iter().map(|g| (g.chr, g.pos.x, g.advance_width)).collect::<Vec<_>>()
+        );
+        for glyph in &row.glyphs[ligature + 1..] {
+            assert_eq!(glyph.pos.x, row.glyphs[ligature].pos.x, "{:?}", glyph.chr);
+        }
+        let end = galley.pos_from_cursor(galley.end()).min.x;
+        assert!(
+            end <= galley.rect.min.x + 1.0,
+            "cursor at x={end}, text spans {:?}",
+            galley.rect.x_range()
         );
     }
 
