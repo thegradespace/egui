@@ -23,6 +23,8 @@ pub use winit;
 // TODO(emilk): remove once we are on a winit with https://github.com/rust-windowing/winit/pull/4732
 #[cfg(target_os = "macos")]
 mod macos_scroll_momentum;
+#[cfg(target_os = "macos")]
+mod macos_window_move;
 
 pub mod clipboard;
 mod clipboard_bridge;
@@ -2117,6 +2119,9 @@ impl State {
         if let Some(accesskit) = self.accesskit.as_mut() {
             accesskit.process_event(window, event);
         }
+
+        #[cfg(target_os = "macos")]
+        macos_window_move::on_window_event(window, event);
 
         // A new input generation invalidates a pending paste on an edit, focus/selection change
         // or close. Releases and repaints deliberately leave it in flight.
@@ -4389,6 +4394,12 @@ fn process_viewport_command(
         }
         ViewportCommand::StartDrag => {
             // If `.has_focus()` is not checked on x11 the input will be permanently taken until the app is killed!
+            // Gradespace: on macOS the window is moved here; see `macos_window_move`.
+            #[cfg(target_os = "macos")]
+            if window.has_focus() && !macos_window_move::start(window) {
+                log::warn!("{command:?}: the window's position is unknown");
+            }
+            #[cfg(not(target_os = "macos"))]
             if window.has_focus()
                 && let Err(err) = window.drag_window()
             {
