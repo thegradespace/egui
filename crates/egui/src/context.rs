@@ -5424,6 +5424,43 @@ fn speak_text_blocks(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
         text
     };
 
+    // A page view may leave its caret on a plain container inside it, while the keyboard is on the view: the view then
+    // takes the caret, as a screen reader asks the focused node for it.
+    let caret_below = |start: usize| -> Option<usize> {
+        let mut visited = vec![false; nodes.len()];
+        let mut stack = vec![start];
+        while let Some(at) = stack.pop() {
+            if std::mem::replace(&mut visited[at], true) {
+                continue;
+            }
+            for child in nodes[at].1.children().iter().rev() {
+                let Some(&child) = index.get(child) else {
+                    continue;
+                };
+                if matches!(
+                    nodes[child].1.role(),
+                    Role::GenericContainer | Role::Unknown | Role::Group
+                ) {
+                    if nodes[child].1.text_selection().is_some() {
+                        return Some(child);
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+        None
+    };
+    let lifted: Vec<(usize, usize)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, node))| {
+            node.role() == Role::Canvas
+                && node.text_selection().is_none()
+                && node.supports_action(accesskit::Action::Focus)
+        })
+        .filter_map(|(i, _)| Some((i, caret_below(i)?)))
+        .collect();
+
     let mut changes: Vec<(usize, Role, String)> = Vec::new();
     for (i, (_, node)) in nodes.iter().enumerate() {
         let role = match node.role() {
@@ -5437,12 +5474,19 @@ fn speak_text_blocks(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
             {
                 Role::MultilineTextInput
             }
+            Role::Canvas if lifted.iter().any(|(at, _)| *at == i) => Role::MultilineTextInput,
             // An image is a leaf to VoiceOver: a page view without a caret is a document.
             Role::Canvas => Role::Document,
             _ => continue,
         };
         if let Some(text) = text_below(i) {
             changes.push((i, role, text));
+        }
+    }
+    for (i, from) in lifted {
+        if let Some(selection) = nodes[from].1.text_selection().copied() {
+            nodes[from].1.clear_text_selection();
+            nodes[i].1.set_text_selection(selection);
         }
     }
     for (i, role, text) in changes {
@@ -5515,6 +5559,34 @@ mod test {
         );
         assert_eq!(nodes[1].1.role_description(), Some("heading level 1"));
         assert_eq!(nodes[0].1.value(), Some("Title\nWords\nMore"));
+    }
+
+    /// A page view with the keyboard takes the caret that a container inside it holds.
+    #[test]
+    fn a_focusable_view_takes_the_caret_of_the_container_inside_it() {
+        use accesskit::{Action, Node, NodeId, Role, TextPosition, TextSelection};
+        let at = TextPosition {
+            node: NodeId(3),
+            character_index: 2,
+        };
+        let selection = TextSelection {
+            anchor: at,
+            focus: at,
+        };
+        let mut view = Node::new(Role::Canvas);
+        view.set_children(vec![NodeId(2)]);
+        view.add_action(Action::Focus);
+        let mut inner = Node::new(Role::GenericContainer);
+        inner.set_children(vec![NodeId(3)]);
+        inner.set_text_selection(selection);
+        let mut run = Node::new(Role::TextRun);
+        run.set_value("Words");
+        let mut nodes = vec![(NodeId(1), view), (NodeId(2), inner), (NodeId(3), run)];
+        super::speak_text_blocks(&mut nodes);
+        assert_eq!(nodes[0].1.role(), Role::MultilineTextInput);
+        assert_eq!(nodes[0].1.text_selection(), Some(&selection));
+        assert_eq!(nodes[0].1.value(), Some("Words"));
+        assert_eq!(nodes[1].1.text_selection(), None);
     }
 
     use crate::{FontDefinitions, Panel};
