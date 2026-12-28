@@ -3454,6 +3454,9 @@ impl ContextImpl {
                     .map(|(id, node)| (id.accesskit_id(), node))
                     .collect();
                 flatten_labelled_by(&mut nodes);
+                if cfg!(target_os = "macos") {
+                    speak_text_blocks(&mut nodes);
+                }
                 platform_output.accesskit_update = Some(accesskit::TreeUpdate {
                     nodes,
                     tree: Some(accesskit::TreeInfo::new(root_id)),
@@ -5509,8 +5512,143 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
     }
 }
 
+/// Rewrites text blocks into roles that AccessKit's macOS adapter gives a text to.
+///
+/// The adapter leaves `TextRun` nodes out of the tree and takes the text of a node from its runs only for labels,
+/// documents and text fields. A paragraph, heading or list item made of runs therefore reaches VoiceOver as an
+/// empty group. Each one with neither a name nor a value becomes a label, and a heading says that it is one. A node
+/// that carries a text selection but is no text field (a page view) becomes a multi-line one, so that VoiceOver
+/// follows its caret and its selection.
+fn speak_text_blocks(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
+    use accesskit::Role;
+    profiling::function_scope!();
+
+    if !nodes.iter().any(|(_, node)| node.role() == Role::TextRun) {
+        return;
+    }
+    let index: std::collections::HashMap<accesskit::NodeId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (*id, i))
+        .collect();
+    // The text of the runs below a node, in order; `None` without any.
+    let text_below = |start: usize| -> Option<String> {
+        let mut text: Option<String> = None;
+        let mut visited = vec![false; nodes.len()];
+        let mut stack = vec![start];
+        while let Some(at) = stack.pop() {
+            if std::mem::replace(&mut visited[at], true) {
+                continue;
+            }
+            let node = &nodes[at].1;
+            if node.role() == Role::TextRun {
+                text.get_or_insert_default()
+                    .push_str(node.value().unwrap_or_default());
+            } else {
+                stack.extend(
+                    node.children()
+                        .iter()
+                        .rev()
+                        .filter_map(|id| index.get(id).copied()),
+                );
+            }
+        }
+        text
+    };
+
+    let mut changes: Vec<(usize, Role, String)> = Vec::new();
+    for (i, (_, node)) in nodes.iter().enumerate() {
+        let role = match node.role() {
+            Role::Paragraph | Role::Heading | Role::ListItem
+                if node.label().is_none_or(str::is_empty) && node.value().is_none() =>
+            {
+                Role::Label
+            }
+            Role::Canvas | Role::Image | Role::Group | Role::Pane | Role::Unknown
+                if node.text_selection().is_some() =>
+            {
+                Role::MultilineTextInput
+            }
+            // An image is a leaf to VoiceOver: a page view without a caret is a document.
+            Role::Canvas => Role::Document,
+            _ => continue,
+        };
+        if let Some(text) = text_below(i) {
+            changes.push((i, role, text));
+        }
+    }
+    for (i, role, text) in changes {
+        let node = &mut nodes[i].1;
+        if node.role() == Role::Heading && node.role_description().is_none() {
+            let description = node.level().map_or_else(
+                || "heading".to_owned(),
+                |level| format!("heading level {}", level + 1),
+            );
+            node.set_role_description(description);
+        }
+        match role {
+            Role::Label => node.clear_label(),
+            Role::MultilineTextInput if node.value().is_none() => node.set_value(text),
+            _ => {}
+        }
+        node.set_role(role);
+    }
+}
+
 #[cfg(test)]
 mod test {
+    #[test]
+    fn text_blocks_are_spoken_and_named_ones_are_left_alone() {
+        use accesskit::{Node, NodeId, Role, TextPosition, TextSelection};
+        let node = |role: Role, children: &[u64]| {
+            let mut node = Node::new(role);
+            node.set_children(children.iter().map(|id| NodeId(*id)).collect::<Vec<_>>());
+            node
+        };
+        let mut view = node(Role::Canvas, &[2, 3, 4, 5]);
+        let at = TextPosition {
+            node: NodeId(6),
+            character_index: 0,
+        };
+        view.set_text_selection(TextSelection {
+            anchor: at,
+            focus: at,
+        });
+        let mut heading = node(Role::Heading, &[6]);
+        heading.set_level(0);
+        let mut named = node(Role::Paragraph, &[8]);
+        named.set_label("Named");
+        let run = |text: &str| {
+            let mut run = Node::new(Role::TextRun);
+            run.set_value(text);
+            run
+        };
+        let mut nodes = vec![
+            (NodeId(1), view),
+            (NodeId(2), heading),
+            (NodeId(3), node(Role::Paragraph, &[7])),
+            (NodeId(4), named),
+            (NodeId(5), node(Role::Paragraph, &[])),
+            (NodeId(6), run("Title\n")),
+            (NodeId(7), run("Words\n")),
+            (NodeId(8), run("More")),
+        ];
+        super::speak_text_blocks(&mut nodes);
+        let roles: Vec<Role> = nodes.iter().take(5).map(|(_, node)| node.role()).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::MultilineTextInput,
+                Role::Label,
+                Role::Label,
+                Role::Paragraph,
+                Role::Paragraph
+            ]
+        );
+        assert_eq!(nodes[1].1.role_description(), Some("heading level 1"));
+        assert_eq!(nodes[0].1.value(), Some("Title\nWords\nMore"));
+    }
+
     use crate::{FontDefinitions, Panel};
 
     use super::Context;
